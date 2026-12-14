@@ -6,23 +6,36 @@ export interface CandleLike {
   close: number;
 }
 
+export type OrbContext = "TIGHT" | "NORMAL" | "WIDE";
+
+export type OrbStatus =
+  | "BREAKOUT_UP"
+  | "BREAKDOWN"
+  | "INSIDE_RANGE"
+  | "FAILED_BREAKOUT"
+  | "PENDING";
+
+export interface OrbOptions {
+  enabled: boolean;
+  minutes: number; // 5, 10, 15, 30, 60
+  day?: "latest" | string; // "YYYY-MM-DD" or "latest"
+}
+
 export interface OrbResult {
   hasData: boolean;
+  enabled: boolean;
   windowLabel: string;
+  sessionDate: string | null;
+  availableDays: string[];
   orbHigh: number | null;
   orbLow: number | null;
   orbRangePct: number | null;
-  context: "TIGHT" | "NORMAL" | "WIDE" | null;
-  status:
-    | "BREAKOUT_UP"
-    | "BREAKDOWN"
-    | "INSIDE_RANGE"
-    | "FAILED_BREAKOUT"
-    | "PENDING"
-    | null;
+  context: OrbContext | null;
+  status: OrbStatus | null;
   orbScore: number | null;
   distToHighPct: number | null;
   distToLowPct: number | null;
+  message?: string;
 }
 
 function istPartsFromShifted(shiftedSec: number) {
@@ -36,28 +49,25 @@ function istPartsFromShifted(shiftedSec: number) {
   };
 }
 
-// Start time of the *second* bar → gives exactly the first-bar opening range window
-function getOrbEndMinute(tf: string): { h: number; m: number } | null {
-  switch (tf) {
-    case "5m":
-      return { h: 9, m: 20 };
-    case "10m":
-      return { h: 9, m: 25 };
-    case "15m":
-      return { h: 9, m: 30 };
-    case "30m":
-      return { h: 9, m: 45 };
-    case "1h":
-      return { h: 10, m: 15 };
-    default:
-      return null;
-  }
+function dateKeyFromParts(p: { y: number; mo: number; day: number }): string {
+  const mm = String(p.mo + 1).padStart(2, "0");
+  const dd = String(p.day).padStart(2, "0");
+  return `${p.y}-${mm}-${dd}`;
 }
 
-export function computeOrb(data: CandleLike[], timeframe: string): OrbResult {
-  const empty: OrbResult = {
+function formatMinutes(total: number): string {
+  const h = Math.floor(total / 60) % 24;
+  const m = total % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function emptyResult(enabled: boolean): OrbResult {
+  return {
     hasData: false,
+    enabled,
     windowLabel: "",
+    sessionDate: null,
+    availableDays: [],
     orbHigh: null,
     orbLow: null,
     orbRangePct: null,
@@ -67,60 +77,89 @@ export function computeOrb(data: CandleLike[], timeframe: string): OrbResult {
     distToHighPct: null,
     distToLowPct: null,
   };
+}
 
-  const endMin = getOrbEndMinute(timeframe);
-  if (!endMin || data.length === 0) return empty;
+export function computeOrb(
+  data: CandleLike[],
+  timeframe: string,
+  options: OrbOptions
+): OrbResult {
+  const enabled = options.enabled && timeframe !== "1d";
+  if (!enabled) return emptyResult(false);
 
-  const numeric = data.filter(
+  const minutes = Math.max(1, Math.round(options.minutes || 15));
+  const startMinute = 9 * 60 + 15; // 09:15 IST
+  const endMinute = startMinute + minutes;
+  const windowLabel = `${formatMinutes(startMinute)}–${formatMinutes(endMinute)}`;
+
+  const numeric = (data || []).filter(
     (c): c is CandleLike & { time: number } => typeof c.time === "number"
   );
-  if (numeric.length === 0) return empty;
 
-  const lastCandle = numeric[numeric.length - 1];
-  const lastParts = istPartsFromShifted(lastCandle.time);
-  const lastDateKey = `${lastParts.y}-${lastParts.mo}-${lastParts.day}`;
+  if (numeric.length === 0) {
+    return {
+      ...emptyResult(true),
+      windowLabel,
+      message: "No intraday candles available for ORB.",
+    };
+  }
 
-  const startMin = 9 * 60 + 15;
-  const endMinute = endMin.h * 60 + endMin.m;
+  // Group dates present in the candles (IST shifted timestamps)
+  const daySet = new Set<string>();
+  for (const c of numeric) {
+    daySet.add(dateKeyFromParts(istPartsFromShifted(c.time)));
+  }
+  const availableDays = Array.from(daySet).sort().reverse();
 
-  const orbCandles = numeric.filter((c) => {
+  const requestedDay = options.day && options.day !== "latest" ? options.day : null;
+  const sessionDate =
+    requestedDay && availableDays.includes(requestedDay)
+      ? requestedDay
+      : availableDays[0] ?? null;
+
+  if (!sessionDate) {
+    return { ...emptyResult(true), windowLabel, message: "No trading day found." };
+  }
+
+  const sessionCandles = numeric.filter(
+    (c) => dateKeyFromParts(istPartsFromShifted(c.time)) === sessionDate
+  );
+
+  const orbCandles = sessionCandles.filter((c) => {
     const p = istPartsFromShifted(c.time);
-    const key = `${p.y}-${p.mo}-${p.day}`;
-    if (key !== lastDateKey) return false;
     const mins = p.h * 60 + p.m;
-    return mins >= startMin && mins < endMinute;
+    return mins >= startMinute && mins < endMinute;
   });
-
-  const endLabel = `${String(endMin.h).padStart(2, "0")}:${String(
-    endMin.m
-  ).padStart(2, "0")}`;
 
   if (orbCandles.length === 0) {
     return {
-      ...empty,
-      windowLabel: `09:15–${endLabel}`,
+      ...emptyResult(true),
+      windowLabel,
+      sessionDate,
+      availableDays,
       status: "PENDING",
+      message: `Opening range candles (${windowLabel}) not present for ${sessionDate}.`,
     };
   }
 
   const orbHigh = Math.max(...orbCandles.map((c) => c.high));
   const orbLow = Math.min(...orbCandles.map((c) => c.low));
-  const orbRangePct = ((orbHigh - orbLow) / orbHigh) * 100;
+  const orbRangePct = orbLow > 0 ? ((orbHigh - orbLow) / orbLow) * 100 : 0;
 
-  let context: "TIGHT" | "NORMAL" | "WIDE";
+  let context: OrbContext;
   if (orbRangePct <= 0.8) context = "TIGHT";
   else if (orbRangePct <= 1.8) context = "NORMAL";
   else context = "WIDE";
 
-  const postOrb = numeric.filter((c) => {
+  const postOrb = sessionCandles.filter((c) => {
     const p = istPartsFromShifted(c.time);
-    const key = `${p.y}-${p.mo}-${p.day}`;
-    if (key !== lastDateKey) return false;
     const mins = p.h * 60 + p.m;
     return mins >= endMinute;
   });
 
-  const lastClose = lastCandle.close;
+  const lastSessionCandle = sessionCandles[sessionCandles.length - 1];
+  const lastClose = lastSessionCandle.close;
+
   let brokeUp = false;
   let brokeDown = false;
   for (const c of postOrb) {
@@ -128,21 +167,32 @@ export function computeOrb(data: CandleLike[], timeframe: string): OrbResult {
     if (c.low < orbLow) brokeDown = true;
   }
 
-  let status: OrbResult["status"];
-  if (lastClose > orbHigh) status = "BREAKOUT_UP";
-  else if (lastClose < orbLow) status = "BREAKDOWN";
-  else if (brokeUp || brokeDown) status = "FAILED_BREAKOUT";
-  else status = "INSIDE_RANGE";
+  let status: OrbStatus;
+  if (postOrb.length === 0) {
+    status = "PENDING";
+  } else if (lastClose > orbHigh) {
+    status = "BREAKOUT_UP";
+  } else if (lastClose < orbLow) {
+    status = "BREAKDOWN";
+  } else if (brokeUp || brokeDown) {
+    status = "FAILED_BREAKOUT";
+  } else {
+    status = "INSIDE_RANGE";
+  }
 
-  const distToHighPct = ((orbHigh - lastClose) / lastClose) * 100;
-  const distToLowPct = ((lastClose - orbLow) / lastClose) * 100;
+  const distToHighPct = lastClose > 0 ? ((orbHigh - lastClose) / lastClose) * 100 : 0;
+  const distToLowPct = lastClose > 0 ? ((lastClose - orbLow) / lastClose) * 100 : 0;
 
   let orbScore = Math.max(0, Math.min(100, 100 - orbRangePct * 40));
   if (status === "BREAKOUT_UP") orbScore = Math.min(100, orbScore + 15);
+  if (status === "BREAKDOWN") orbScore = Math.min(100, orbScore + 5);
 
   return {
     hasData: true,
-    windowLabel: `09:15–${endLabel}`,
+    enabled: true,
+    windowLabel,
+    sessionDate,
+    availableDays,
     orbHigh,
     orbLow,
     orbRangePct,

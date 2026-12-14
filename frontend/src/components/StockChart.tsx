@@ -90,6 +90,23 @@ function getTimeStepSeconds(timeframe: string): number {
   }
 }
 
+function autoOrbMinutesForTf(tf: string): number {
+  switch (tf) {
+    case "5m":
+      return 5;
+    case "10m":
+      return 10;
+    case "15m":
+      return 15;
+    case "30m":
+      return 30;
+    case "1h":
+      return 60;
+    default:
+      return 15;
+  }
+}
+
 function computeEmaValues(data: CandleData[], period: number): (number | null)[] {
   const result: (number | null)[] = new Array(data.length).fill(null);
   if (data.length === 0) return result;
@@ -131,7 +148,6 @@ export default function StockChart({
   const orbLowLineRef = useRef<IPriceLine | null>(null);
   const markersRef = useRef<SeriesMarker<Time>[]>([]);
 
-  // Live bar & EMA refs for 1.5s tick streaming without resetting chart zoom
   const lastBarRef = useRef<{
     time: number;
     open: number;
@@ -150,8 +166,13 @@ export default function StockChart({
   const [showMaCross, setShowMaCross] = useState<boolean>(true);
   const [showProjections, setShowProjections] = useState<boolean>(true);
   const [showSupportResistance, setShowSupportResistance] = useState<boolean>(true);
-  const [showOrb, setShowOrb] = useState<boolean>(true);
   const [indicatorsOpen, setIndicatorsOpen] = useState<boolean>(false);
+
+  // ORB states
+  const [showOrb, setShowOrb] = useState<boolean>(true);
+  const [orbWindowMode, setOrbWindowMode] = useState<string>("auto"); // auto | 5 | 10 | 15 | 30 | 60
+  const [orbDay, setOrbDay] = useState<string>("latest");
+  const [orbData, setOrbData] = useState<CandleData[] | null>(null);
 
   const showMaCrossRef = useRef<boolean>(showMaCross);
   const showProjectionsRef = useRef<boolean>(showProjections);
@@ -164,6 +185,65 @@ export default function StockChart({
   const [crossType, setCrossType] = useState<"bullish" | "bearish" | "none">("none");
   const [legend, setLegend] = useState<LegendValues | null>(null);
   const [liveHeader, setLiveHeader] = useState<LiveHeaderState | null>(null);
+
+  // ORB prefs persistence
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem("orb_prefs");
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (typeof p.showOrb === "boolean") setShowOrb(p.showOrb);
+        if (typeof p.orbWindowMode === "string") setOrbWindowMode(p.orbWindowMode);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "orb_prefs",
+        JSON.stringify({ showOrb, orbWindowMode })
+      );
+    } catch {
+      // ignore
+    }
+  }, [showOrb, orbWindowMode]);
+
+  // Reset ORB day when symbol changes
+  useEffect(() => {
+    setOrbDay("latest");
+  }, [symbol]);
+
+  // Fetch 5m candles for accurate ORB when viewing higher timeframe
+  const needOrb5m =
+    showOrb && !!symbol && timeframe !== "1d" && timeframe !== "5m";
+
+  useEffect(() => {
+    if (!needOrb5m) {
+      setOrbData(null);
+      return;
+    }
+    const token = localStorage.getItem("token");
+    if (!token) {
+      setOrbData(null);
+      return;
+    }
+    let active = true;
+    setOrbData(null);
+    api
+      .getCandles(token, symbol, "5m")
+      .then((res) => {
+        if (active) setOrbData(res?.data || []);
+      })
+      .catch(() => {
+        if (active) setOrbData(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [needOrb5m, symbol]);
 
   // Reset live header override when symbol or stock base data changes
   useEffect(() => {
@@ -206,7 +286,13 @@ export default function StockChart({
       if (f !== null) fastMA.push({ time: data[i].time as Time, value: f });
       if (s !== null) slowMA.push({ time: data[i].time as Time, value: s });
 
-      if (i > 0 && f !== null && s !== null && fastVals[i - 1] !== null && slowVals[i - 1] !== null) {
+      if (
+        i > 0 &&
+        f !== null &&
+        s !== null &&
+        fastVals[i - 1] !== null &&
+        slowVals[i - 1] !== null
+      ) {
         const pf = fastVals[i - 1]!;
         const ps = slowVals[i - 1]!;
         if (pf <= ps && f > s) {
@@ -248,15 +334,24 @@ export default function StockChart({
       if (prevFast.value <= prevSlow.value && lastFast.value > lastSlow.value) {
         cType = "bullish";
         signalText = `Live ${timeframe} Bullish Crossover: 9-EMA crossed above 21-EMA on the current candle.`;
-      } else if (prevFast.value >= prevSlow.value && lastFast.value < lastSlow.value) {
+      } else if (
+        prevFast.value >= prevSlow.value &&
+        lastFast.value < lastSlow.value
+      ) {
         cType = "bearish";
         signalText = `Live ${timeframe} Bearish Crossover: 9-EMA crossed below 21-EMA on the current candle.`;
       } else if (slopeDiff !== 0) {
         const candlesToCross = -diff / slopeDiff;
         const timeStep = getTimeStepSeconds(timeframe);
 
-        if (candlesToCross > 0 && candlesToCross < 25 && typeof lastFast.time === "number") {
-          const crossTime = new Date((lastFast.time + candlesToCross * timeStep) * 1000);
+        if (
+          candlesToCross > 0 &&
+          candlesToCross < 25 &&
+          typeof lastFast.time === "number"
+        ) {
+          const crossTime = new Date(
+            (lastFast.time + candlesToCross * timeStep) * 1000
+          );
           signalText = `Approaching ${timeframe} Cross: 9-EMA & 21-EMA converging to intersect in ~${Math.round(
             candlesToCross
           )} bars (approx. ${crossTime.toLocaleTimeString([], {
@@ -267,17 +362,24 @@ export default function StockChart({
 
           for (let i = 1; i <= Math.ceil(candlesToCross) + 2; i++) {
             const futureTime = (lastFast.time + i * timeStep) as Time;
-            projectedFast.push({ time: futureTime, value: lastFast.value + fastSlope * i });
-            projectedSlow.push({ time: futureTime, value: lastSlow.value + slowSlope * i });
+            projectedFast.push({
+              time: futureTime,
+              value: lastFast.value + fastSlope * i,
+            });
+            projectedSlow.push({
+              time: futureTime,
+              value: lastSlow.value + slowSlope * i,
+            });
           }
           cType = fastSlope > slowSlope ? "bullish" : "bearish";
         } else {
           cType = lastFast.value > lastSlow.value ? "bullish" : "bearish";
           signalText = `${timeframe} Trend Alignment: 9-EMA is ${
             lastFast.value > lastSlow.value ? "above" : "below"
-          } 21-EMA (spread ${(((lastFast.value - lastSlow.value) / lastSlow.value) * 100).toFixed(
-            2
-          )}%).`;
+          } 21-EMA (spread ${(
+            ((lastFast.value - lastSlow.value) / lastSlow.value) *
+            100
+          ).toFixed(2)}%).`;
         }
       }
     }
@@ -306,7 +408,41 @@ export default function StockChart({
     };
   }, [data, timeframe]);
 
-  const orb = useMemo(() => computeOrb(data, timeframe), [data, timeframe]);
+  const orbEnabled = showOrb && timeframe !== "1d";
+  const effectiveOrbMinutes =
+    orbWindowMode === "auto"
+      ? autoOrbMinutesForTf(timeframe)
+      : Number(orbWindowMode);
+
+  const orbSource = useMemo(() => {
+    if (timeframe === "5m") return data;
+    return orbData || [];
+  }, [timeframe, data, orbData]);
+
+  const orb = useMemo(
+    () =>
+      computeOrb(orbSource, timeframe, {
+        enabled: orbEnabled,
+        minutes: effectiveOrbMinutes,
+        day: orbDay,
+      }),
+    [orbSource, timeframe, orbEnabled, effectiveOrbMinutes, orbDay]
+  );
+
+  useEffect(() => {
+    if (
+      orbDay !== "latest" &&
+      orb.availableDays.length > 0 &&
+      !orb.availableDays.includes(orbDay)
+    ) {
+      setOrbDay("latest");
+    }
+  }, [orb.availableDays, orbDay]);
+
+  const selectedOrbDay =
+    orbDay !== "latest" && orb.availableDays.includes(orbDay)
+      ? orbDay
+      : "latest";
 
   // Effect 1: Build chart and series ONLY when candle data or timeframe changes
   useEffect(() => {
@@ -454,8 +590,12 @@ export default function StockChart({
         return;
       }
       crosshairActiveRef.current = true;
-      const fastPoint = param.seriesData.get(fastSeries) as { value: number } | undefined;
-      const slowPoint = param.seriesData.get(slowSeries) as { value: number } | undefined;
+      const fastPoint = param.seriesData.get(fastSeries) as
+        | { value: number }
+        | undefined;
+      const slowPoint = param.seriesData.get(slowSeries) as
+        | { value: number }
+        | undefined;
       setLegend({
         open: candlePoint.open,
         high: candlePoint.high,
@@ -491,16 +631,20 @@ export default function StockChart({
     };
   }, [data, timeframe, computedIndicators]);
 
-  // Effect 2: Toggle MA Cross, Projections & Markers WITHOUT destroying chart or resetting zoom/scroll
+  // Effect 2: Toggle MA Cross, Projections & Markers
   useEffect(() => {
     fastSeriesRef.current?.applyOptions({ visible: showMaCross });
     slowSeriesRef.current?.applyOptions({ visible: showMaCross });
-    projFastSeriesRef.current?.applyOptions({ visible: showMaCross && showProjections });
-    projSlowSeriesRef.current?.applyOptions({ visible: showMaCross && showProjections });
+    projFastSeriesRef.current?.applyOptions({
+      visible: showMaCross && showProjections,
+    });
+    projSlowSeriesRef.current?.applyOptions({
+      visible: showMaCross && showProjections,
+    });
     candleSeriesRef.current?.setMarkers(showMaCross ? markersRef.current : []);
   }, [showMaCross, showProjections]);
 
-  // Effect 3: Toggle Support/Resistance price lines WITHOUT resetting zoom/scroll
+  // Effect 3: Toggle Support/Resistance price lines
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     if (!candleSeries) return;
@@ -536,7 +680,13 @@ export default function StockChart({
         });
       }
     }
-  }, [showSupportResistance, stock?.support, stock?.resistance, data, timeframe]);
+  }, [
+    showSupportResistance,
+    stock?.support,
+    stock?.resistance,
+    data,
+    timeframe,
+  ]);
 
   // Effect 3b: Draw ORB High / Low horizontal lines
   useEffect(() => {
@@ -552,14 +702,20 @@ export default function StockChart({
       orbLowLineRef.current = null;
     }
 
-    if (showOrb && orb.hasData && orb.orbHigh !== null && orb.orbLow !== null) {
+    if (
+      orbEnabled &&
+      timeframe !== "1d" &&
+      orb.hasData &&
+      orb.orbHigh !== null &&
+      orb.orbLow !== null
+    ) {
       orbHighLineRef.current = candleSeries.createPriceLine({
         price: orb.orbHigh,
         color: "#059669",
         lineWidth: 2,
         lineStyle: LineStyle.Solid,
         axisLabelVisible: true,
-        title: "ORB H",
+        title: `ORB H (${orb.windowLabel})`,
       });
       orbLowLineRef.current = candleSeries.createPriceLine({
         price: orb.orbLow,
@@ -567,12 +723,12 @@ export default function StockChart({
         lineWidth: 2,
         lineStyle: LineStyle.Solid,
         axisLabelVisible: true,
-        title: "ORB L",
+        title: `ORB L (${orb.windowLabel})`,
       });
     }
-  }, [showOrb, orb, data, timeframe]);
+  }, [orbEnabled, orb, timeframe, data]);
 
-  // Effect 4: 1.5-second Real-Time Live Tick Stream (candlestickSeries.update + EMA updates)
+  // Effect 4: 1.5-second Real-Time Live Tick Stream
   useEffect(() => {
     let active = true;
     const token = localStorage.getItem("token");
@@ -585,11 +741,15 @@ export default function StockChart({
     const pollTick = async () => {
       try {
         const tick = await api.getLiveTick(token, symbol);
-        if (!active || typeof tick?.price !== "number" || tick.price <= 0) return;
+        if (!active || typeof tick?.price !== "number" || tick.price <= 0)
+          return;
 
         setLiveHeader({
           price: tick.price,
-          pct_change: typeof tick.pct_change === "number" ? tick.pct_change : fallbackPctRef.current,
+          pct_change:
+            typeof tick.pct_change === "number"
+              ? tick.pct_change
+              : fallbackPctRef.current,
           market_open: Boolean(tick.market_open),
         });
 
@@ -597,16 +757,21 @@ export default function StockChart({
         const currentBar = lastBarRef.current;
         if (!candleSeries || !currentBar) return;
 
-        const tickIst = typeof tick.timestamp === "number" ? tick.timestamp : currentBar.time;
+        const tickIst =
+          typeof tick.timestamp === "number" ? tick.timestamp : currentBar.time;
         const tickBucketTime = Math.floor(tickIst / stepSec) * stepSec;
 
         let updatedBar = currentBar;
         const emaState = emaStateRef.current;
 
-        // Open a new intraday bar only when NSE is open and bucket rolled forward within current session
         const sameIstDay =
-          Math.floor(tickBucketTime / 86400) === Math.floor(currentBar.time / 86400);
-        if (tick.market_open && tickBucketTime > currentBar.time && (sameIstDay || timeframe === "1d")) {
+          Math.floor(tickBucketTime / 86400) ===
+          Math.floor(currentBar.time / 86400);
+        if (
+          tick.market_open &&
+          tickBucketTime > currentBar.time &&
+          (sameIstDay || timeframe === "1d")
+        ) {
           emaState.prevFast = emaState.currFast;
           emaState.prevSlow = emaState.currSlow;
           updatedBar = {
@@ -641,7 +806,8 @@ export default function StockChart({
           });
         }
         if (emaState.prevSlow !== null) {
-          const nextSlow = updatedBar.close * k21 + emaState.prevSlow * (1 - k21);
+          const nextSlow =
+            updatedBar.close * k21 + emaState.prevSlow * (1 - k21);
           emaState.currSlow = nextSlow;
           slowSeriesRef.current?.update({
             time: updatedBar.time as Time,
@@ -660,7 +826,7 @@ export default function StockChart({
           });
         }
       } catch {
-        // Silently ignore transient tick poll failures
+        // ignore transient failures
       }
     };
 
@@ -679,13 +845,12 @@ export default function StockChart({
     (showMaCross ? 1 : 0) +
     (showMaCross && showProjections ? 1 : 0) +
     (showSupportResistance && stock ? 1 : 0) +
-    (showOrb && orb.hasData ? 1 : 0);
+    (orbEnabled && orb.hasData ? 1 : 0);
 
   return (
     <div className="relative w-full rounded-lg border border-[#DCE4F0] bg-white shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
       {/* Chart Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#DCE4F0] px-4 py-3.5 sm:px-5">
-        {/* Left: Symbol, Name, Live Price, % Change, MA Spread, Score, ORB badges */}
         <div className="flex flex-wrap items-center gap-3">
           <div>
             <div className="flex items-center gap-2">
@@ -702,7 +867,9 @@ export default function StockChart({
               )}
             </div>
             {stock?.company_name && (
-              <p className="text-xs font-medium text-slate-500">{stock.company_name}</p>
+              <p className="text-xs font-medium text-slate-500">
+                {stock.company_name}
+              </p>
             )}
           </div>
 
@@ -736,41 +903,55 @@ export default function StockChart({
               <span className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF] px-2 py-1 text-xs font-semibold tabular-nums text-[#1D4ED8]">
                 Score: {stock.score}
               </span>
-              {showOrb && orb.hasData && orb.orbHigh !== null && orb.orbLow !== null && (
-                <>
-                  <span
-                    className="rounded-md border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-1 text-xs font-semibold tabular-nums text-[#047857]"
-                    title={`Opening Range: ${orb.windowLabel} IST`}
-                  >
-                    ORB H: ₹{formatIndianPrice(orb.orbHigh)}
-                  </span>
-                  <span
-                    className="rounded-md border border-[#FECACA] bg-[#FEF2F2] px-2 py-1 text-xs font-semibold tabular-nums text-[#B91C1C]"
-                    title={`Opening Range: ${orb.windowLabel} IST`}
-                  >
-                    ORB L: ₹{formatIndianPrice(orb.orbLow)}
-                  </span>
-                  <span
-                    className={`rounded-md border px-2 py-1 text-xs font-semibold tabular-nums ${
-                      orb.status === "BREAKOUT_UP"
-                        ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#047857]"
-                        : orb.status === "BREAKDOWN"
-                        ? "border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]"
-                        : orb.status === "FAILED_BREAKOUT"
-                        ? "border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]"
-                        : "border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8]"
-                    }`}
-                    title={`Opening Range: ${orb.windowLabel} IST • Score ${orb.orbScore?.toFixed(0)}`}
-                  >
-                    ORB {orb.context} • {orb.status?.replace("_", " ")}
-                  </span>
-                </>
-              )}
+
+              {orbEnabled &&
+                orb.hasData &&
+                orb.orbHigh !== null &&
+                orb.orbLow !== null && (
+                  <>
+                    <span
+                      className="rounded-md border border-[#DCE4F0] bg-[#F8FAFC] px-2 py-1 text-xs font-semibold tabular-nums text-slate-700"
+                      title={`Opening Range: ${orb.windowLabel} IST${
+                        orb.sessionDate ? ` • Day ${orb.sessionDate}` : ""
+                      }`}
+                    >
+                      ORB {orb.windowLabel}
+                    </span>
+                    <span
+                      className="rounded-md border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-1 text-xs font-semibold tabular-nums text-[#047857]"
+                      title={`ORB High: ${orb.windowLabel} IST`}
+                    >
+                      ORB H: ₹{formatIndianPrice(orb.orbHigh)}
+                    </span>
+                    <span
+                      className="rounded-md border border-[#FECACA] bg-[#FEF2F2] px-2 py-1 text-xs font-semibold tabular-nums text-[#B91C1C]"
+                      title={`ORB Low: ${orb.windowLabel} IST`}
+                    >
+                      ORB L: ₹{formatIndianPrice(orb.orbLow)}
+                    </span>
+                    <span
+                      className={`rounded-md border px-2 py-1 text-xs font-semibold tabular-nums ${
+                        orb.status === "BREAKOUT_UP"
+                          ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#047857]"
+                          : orb.status === "BREAKDOWN"
+                          ? "border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]"
+                          : orb.status === "FAILED_BREAKOUT"
+                          ? "border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]"
+                          : "border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8]"
+                      }`}
+                      title={`ORB Context: ${orb.context || "—"} • Status: ${
+                        orb.status || "—"
+                      } • Score: ${orb.orbScore?.toFixed(0) ?? "—"}`}
+                    >
+                      ORB {orb.context} •{" "}
+                      {orb.status?.replace("_", " ") || "PENDING"}
+                    </span>
+                  </>
+                )}
             </div>
           )}
         </div>
 
-        {/* Right: Primary Intraday Timeframe Pills + Secondary Higher TF + Close */}
         <div className="flex flex-wrap items-center gap-2.5">
           <div
             role="group"
@@ -835,7 +1016,6 @@ export default function StockChart({
       {/* Dedicated Chart Indicator Toolbar + Live Session Status */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#DCE4F0] bg-[#F8FAFC] px-4 py-2.5 sm:px-5">
         <div className="flex flex-wrap items-center gap-2" ref={indicatorsMenuRef}>
-          {/* Session State Badge */}
           {sessionOpen ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-[#A7F3D0] bg-[#ECFDF5] px-2.5 py-1 text-[11px] font-semibold text-[#047857]">
               <span className="relative flex h-2 w-2">
@@ -851,7 +1031,7 @@ export default function StockChart({
             </span>
           )}
 
-          {/* Primary Indicators Dropdown Button */}
+          {/* Indicators Dropdown */}
           <div className="relative">
             <button
               type="button"
@@ -872,7 +1052,7 @@ export default function StockChart({
             </button>
 
             {indicatorsOpen && (
-              <div className="absolute left-0 top-full z-30 mt-2 w-64 rounded-lg border border-[#DCE4F0] bg-white p-3 shadow-lg">
+              <div className="absolute left-0 top-full z-30 mt-2 w-72 rounded-lg border border-[#DCE4F0] bg-white p-3 shadow-lg">
                 <p className="mb-2 border-b border-[#DCE4F0] pb-2 text-[11px] font-semibold uppercase tracking-wider text-[#1E3A8A]">
                   Chart Overlays
                 </p>
@@ -885,9 +1065,13 @@ export default function StockChart({
                         onChange={(e) => setShowMaCross(e.target.checked)}
                         className="h-3.5 w-3.5 rounded border-[#DCE4F0] accent-[#1D4ED8]"
                       />
-                      <span className="font-medium text-slate-800">MA Cross (9 / 21)</span>
+                      <span className="font-medium text-slate-800">
+                        MA Cross (9 / 21)
+                      </span>
                     </div>
-                    <span className="text-[10px] font-semibold text-[#1D4ED8]">EMA</span>
+                    <span className="text-[10px] font-semibold text-[#1D4ED8]">
+                      EMA
+                    </span>
                   </label>
 
                   <label
@@ -905,25 +1089,82 @@ export default function StockChart({
                         onChange={(e) => setShowProjections(e.target.checked)}
                         className="h-3.5 w-3.5 rounded border-[#DCE4F0] accent-[#1D4ED8]"
                       />
-                      <span className="font-medium text-slate-800">MA Crossover Projection</span>
+                      <span className="font-medium text-slate-800">
+                        MA Crossover Projection
+                      </span>
                     </div>
-                    <span className="text-[10px] font-medium text-slate-500">Dashed</span>
+                    <span className="text-[10px] font-medium text-slate-500">
+                      Dashed
+                    </span>
                   </label>
 
-                  <label className="flex cursor-pointer items-center justify-between rounded-md px-2 py-1.5 hover:bg-[#F1F6FD]">
+                  <label
+                    className={`flex items-center justify-between rounded-md px-2 py-1.5 ${
+                      timeframe === "1d"
+                        ? "cursor-not-allowed opacity-50"
+                        : "cursor-pointer hover:bg-[#F1F6FD]"
+                    }`}
+                  >
                     <div className="flex items-center gap-2">
                       <input
                         type="checkbox"
                         checked={showOrb}
+                        disabled={timeframe === "1d"}
                         onChange={(e) => setShowOrb(e.target.checked)}
                         className="h-3.5 w-3.5 rounded border-[#DCE4F0] accent-[#1D4ED8]"
                       />
                       <span className="font-medium text-slate-800">
-                        ORB Range ({orb.windowLabel || "First Bar"})
+                        ORB Range ({orb.windowLabel || "09:15–09:30"})
                       </span>
                     </div>
-                    <span className="text-[10px] font-medium text-[#047857]">High / Low</span>
+                    <span className="text-[10px] font-medium text-[#047857]">
+                      High / Low
+                    </span>
                   </label>
+
+                  {showOrb && timeframe !== "1d" && (
+                    <div className="space-y-1.5 rounded-md border border-[#DCE4F0] bg-[#F8FAFC] p-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                          ORB Duration
+                        </span>
+                        <select
+                          value={orbWindowMode}
+                          onChange={(e) => setOrbWindowMode(e.target.value)}
+                          className="rounded border border-[#DCE4F0] bg-white px-1.5 py-1 text-[11px] font-medium text-slate-700"
+                        >
+                          <option value="auto">
+                            Auto ({autoOrbMinutesForTf(timeframe)}m)
+                          </option>
+                          <option value="5">5 Min (09:15–09:20)</option>
+                          <option value="10">10 Min (09:15–09:25)</option>
+                          <option value="15">15 Min (09:15–09:30)</option>
+                          <option value="30">30 Min (09:15–09:45)</option>
+                          <option value="60">60 Min (09:15–10:15)</option>
+                        </select>
+                      </div>
+
+                      {orb.availableDays.length > 1 && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                            Session Day
+                          </span>
+                          <select
+                            value={selectedOrbDay}
+                            onChange={(e) => setOrbDay(e.target.value)}
+                            className="rounded border border-[#DCE4F0] bg-white px-1.5 py-1 text-[11px] font-medium text-slate-700"
+                          >
+                            <option value="latest">Latest</option>
+                            {orb.availableDays.map((d) => (
+                              <option key={d} value={d}>
+                                {d}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {stock && (
                     <label className="flex cursor-pointer items-center justify-between rounded-md px-2 py-1.5 hover:bg-[#F1F6FD]">
@@ -931,12 +1172,18 @@ export default function StockChart({
                         <input
                           type="checkbox"
                           checked={showSupportResistance}
-                          onChange={(e) => setShowSupportResistance(e.target.checked)}
+                          onChange={(e) =>
+                            setShowSupportResistance(e.target.checked)
+                          }
                           className="h-3.5 w-3.5 rounded border-[#DCE4F0] accent-[#1D4ED8]"
                         />
-                        <span className="font-medium text-slate-800">Support / Resistance</span>
+                        <span className="font-medium text-slate-800">
+                          Support / Resistance
+                        </span>
                       </div>
-                      <span className="text-[10px] font-medium text-[#047857]">Levels</span>
+                      <span className="text-[10px] font-medium text-[#047857]">
+                        Levels
+                      </span>
                     </label>
                   )}
                 </div>
@@ -944,7 +1191,7 @@ export default function StockChart({
             )}
           </div>
 
-          {/* Immediate Quick-Toggle Pill: MA Cross (EMA/SMA) */}
+          {/* Quick Toggle: MA Cross */}
           <button
             type="button"
             onClick={() => setShowMaCross((prev) => !prev)}
@@ -976,6 +1223,86 @@ export default function StockChart({
               <EyeOffIcon className="h-4 w-4 text-[#64748B]" />
             )}
           </button>
+
+          {/* Quick Toggle: ORB */}
+          <button
+            type="button"
+            onClick={() => setShowOrb((prev) => !prev)}
+            disabled={timeframe === "1d"}
+            title={
+              timeframe === "1d"
+                ? "ORB is available on intraday timeframes only (5m/10m/15m/30m/1H)"
+                : "Toggle Opening Range Breakout High/Low lines"
+            }
+            aria-pressed={showOrb}
+            className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-semibold transition focus:outline-none focus:ring-2 focus:ring-blue-600/20 ${
+              timeframe === "1d"
+                ? "cursor-not-allowed border-[#DCE4F0] bg-slate-100 text-slate-400"
+                : showOrb
+                ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#047857] hover:bg-[#D1FAE5]"
+                : "border-[#DCE4F0] bg-white text-[#64748B] hover:bg-[#F1F6FD] hover:text-slate-800"
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                showOrb && timeframe !== "1d"
+                  ? "bg-[#059669]"
+                  : "bg-[#64748B]"
+              }`}
+            />
+            <span>ORB Range</span>
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wide ${
+                showOrb && timeframe !== "1d"
+                  ? "bg-[#047857] text-white"
+                  : "bg-slate-200 text-slate-600"
+              }`}
+            >
+              {showOrb && timeframe !== "1d" ? "ON" : "OFF"}
+            </span>
+            {showOrb && timeframe !== "1d" ? (
+              <EyeIcon className="h-4 w-4 text-[#047857]" />
+            ) : (
+              <EyeOffIcon className="h-4 w-4 text-[#64748B]" />
+            )}
+          </button>
+
+          {/* ORB Window & Day quick selectors */}
+          {showOrb && timeframe !== "1d" && (
+            <>
+              <select
+                value={orbWindowMode}
+                onChange={(e) => setOrbWindowMode(e.target.value)}
+                title="ORB Window: duration in minutes from 09:15 IST"
+                className="rounded-md border border-[#DCE4F0] bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#BFDBFE] focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              >
+                <option value="auto">
+                  ORB: Auto ({autoOrbMinutesForTf(timeframe)}m)
+                </option>
+                <option value="5">ORB: 5m</option>
+                <option value="10">ORB: 10m</option>
+                <option value="15">ORB: 15m</option>
+                <option value="30">ORB: 30m</option>
+                <option value="60">ORB: 60m</option>
+              </select>
+
+              {orb.availableDays.length > 1 && (
+                <select
+                  value={selectedOrbDay}
+                  onChange={(e) => setOrbDay(e.target.value)}
+                  title="ORB Session Day (IST)"
+                  className="rounded-md border border-[#DCE4F0] bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#BFDBFE] focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                >
+                  <option value="latest">ORB Day: Latest</option>
+                  {orb.availableDays.map((d) => (
+                    <option key={d} value={d}>
+                      ORB Day: {d}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
+          )}
         </div>
 
         {/* Color Legend Pills */}
@@ -992,10 +1319,17 @@ export default function StockChart({
               </span>
             </>
           )}
+          {orbEnabled && orb.hasData && (
+            <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+              <span className="h-0.5 w-3.5 rounded-full bg-[#059669]" />
+              ORB {orb.windowLabel}
+            </span>
+          )}
           {showSupportResistance && stock && (
             <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
               <TrendingUpIcon className="h-4 w-4 text-[#047857]" />
-              S: ₹{formatIndianPrice(stock.support)} / R: ₹{formatIndianPrice(stock.resistance)}
+              S: ₹{formatIndianPrice(stock.support)} / R: ₹
+              {formatIndianPrice(stock.resistance)}
             </span>
           )}
         </div>
@@ -1007,7 +1341,8 @@ export default function StockChart({
           <div className="inline-flex items-center gap-2 text-xs font-medium text-amber-800">
             <AlertTriangleIcon className="h-4 w-4 text-amber-600" />
             <span>
-              Upstox history unavailable for this instrument. Rendering simulated {timeframe} OHLC series.
+              Upstox history unavailable for this instrument. Rendering
+              simulated {timeframe} OHLC series.
             </span>
           </div>
         </div>
@@ -1032,11 +1367,17 @@ export default function StockChart({
             {showMaCross && (
               <span className="border-l border-[#DCE4F0] pl-2.5">
                 <span className="text-[#1D4ED8]">
-                  MA Fast: <strong>{legend.fastMa !== null ? legend.fastMa.toFixed(2) : "—"}</strong>
+                  MA Fast:{" "}
+                  <strong>
+                    {legend.fastMa !== null ? legend.fastMa.toFixed(2) : "—"}
+                  </strong>
                 </span>
                 <span className="mx-1.5 text-slate-300">|</span>
                 <span className="text-[#D97706]">
-                  MA Slow: <strong>{legend.slowMa !== null ? legend.slowMa.toFixed(2) : "—"}</strong>
+                  MA Slow:{" "}
+                  <strong>
+                    {legend.slowMa !== null ? legend.slowMa.toFixed(2) : "—"}
+                  </strong>
                 </span>
               </span>
             )}
@@ -1046,7 +1387,7 @@ export default function StockChart({
         <div ref={chartContainerRef} className="w-full" />
       </div>
 
-      {/* Predictive Analysis Readout (visible while MA Cross is enabled) */}
+      {/* Predictive Analysis Readout */}
       {showMaCross && (
         <div className="border-t border-[#DCE4F0] px-4 py-3 sm:px-5">
           <div
@@ -1061,7 +1402,9 @@ export default function StockChart({
             <ActivityIcon className="mt-0.5 h-[18px] w-[18px] shrink-0" />
             <div>
               <strong className="mb-0.5 flex items-center gap-1.5 font-semibold text-[#0B1F44]">
-                <span>Intraday Moving Average Crossover Analysis ({timeframe})</span>
+                <span>
+                  Intraday Moving Average Crossover Analysis ({timeframe})
+                </span>
                 {crossType !== "none" && (
                   <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider">
                     <CheckIcon className="h-3 w-3" />
