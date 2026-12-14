@@ -90,24 +90,10 @@ function getTimeStepSeconds(timeframe: string): number {
   }
 }
 
-function autoOrbMinutesForTf(tf: string): number {
-  switch (tf) {
-    case "5m":
-      return 5;
-    case "10m":
-      return 10;
-    case "15m":
-      return 15;
-    case "30m":
-      return 30;
-    case "1h":
-      return 60;
-    default:
-      return 15;
-  }
-}
-
-function computeEmaValues(data: CandleData[], period: number): (number | null)[] {
+function computeEmaValues(
+  data: CandleData[],
+  period: number
+): (number | null)[] {
   const result: (number | null)[] = new Array(data.length).fill(null);
   if (data.length === 0) return result;
   const k = 2 / (period + 1);
@@ -144,8 +130,10 @@ export default function StockChart({
   const projSlowSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const supportLineRef = useRef<IPriceLine | null>(null);
   const resistanceLineRef = useRef<IPriceLine | null>(null);
-  const orbHighLineRef = useRef<IPriceLine | null>(null);
-  const orbLowLineRef = useRef<IPriceLine | null>(null);
+
+  // ORB segmented line series refs (per-day)
+  const orbSeriesRef = useRef<ISeriesApi<"Line">[]>([]);
+
   const markersRef = useRef<SeriesMarker<Time>[]>([]);
 
   const lastBarRef = useRef<{
@@ -165,12 +153,13 @@ export default function StockChart({
 
   const [showMaCross, setShowMaCross] = useState<boolean>(true);
   const [showProjections, setShowProjections] = useState<boolean>(true);
-  const [showSupportResistance, setShowSupportResistance] = useState<boolean>(true);
+  const [showSupportResistance, setShowSupportResistance] =
+    useState<boolean>(true);
   const [indicatorsOpen, setIndicatorsOpen] = useState<boolean>(false);
 
-  // ORB states
+  // ORB states (default 5m window = TradingView 0915–0920)
   const [showOrb, setShowOrb] = useState<boolean>(true);
-  const [orbWindowMode, setOrbWindowMode] = useState<string>("auto"); // auto | 5 | 10 | 15 | 30 | 60
+  const [orbWindowMode, setOrbWindowMode] = useState<string>("5");
   const [orbDay, setOrbDay] = useState<string>("latest");
   const [orbData, setOrbData] = useState<CandleData[] | null>(null);
 
@@ -181,19 +170,24 @@ export default function StockChart({
   showProjectionsRef.current = showProjections;
   fallbackPctRef.current = stock?.pct_change ?? 0;
 
-  const [aiSignal, setAiSignal] = useState<string>("Analyzing intraday moving averages...");
-  const [crossType, setCrossType] = useState<"bullish" | "bearish" | "none">("none");
+  const [aiSignal, setAiSignal] = useState<string>(
+    "Analyzing intraday moving averages..."
+  );
+  const [crossType, setCrossType] = useState<"bullish" | "bearish" | "none">(
+    "none"
+  );
   const [legend, setLegend] = useState<LegendValues | null>(null);
   const [liveHeader, setLiveHeader] = useState<LiveHeaderState | null>(null);
 
-  // ORB prefs persistence
+  // Load ORB prefs
   useEffect(() => {
     try {
       const raw = localStorage.getItem("orb_prefs");
       if (raw) {
         const p = JSON.parse(raw);
         if (typeof p.showOrb === "boolean") setShowOrb(p.showOrb);
-        if (typeof p.orbWindowMode === "string") setOrbWindowMode(p.orbWindowMode);
+        if (typeof p.orbWindowMode === "string")
+          setOrbWindowMode(p.orbWindowMode);
       }
     } catch {
       // ignore
@@ -211,12 +205,11 @@ export default function StockChart({
     }
   }, [showOrb, orbWindowMode]);
 
-  // Reset ORB day when symbol changes
   useEffect(() => {
     setOrbDay("latest");
   }, [symbol]);
 
-  // Fetch 5m candles for accurate ORB when viewing higher timeframe
+  // If viewing higher timeframe, fetch 5m candles to compute exact 09:15–09:20 ORB
   const needOrb5m =
     showOrb && !!symbol && timeframe !== "1d" && timeframe !== "5m";
 
@@ -245,7 +238,6 @@ export default function StockChart({
     };
   }, [needOrb5m, symbol]);
 
-  // Reset live header override when symbol or stock base data changes
   useEffect(() => {
     setLiveHeader(
       stock
@@ -258,7 +250,6 @@ export default function StockChart({
     );
   }, [symbol, stock?.price, stock?.pct_change, isMarketOpen]);
 
-  // Close Indicators popover when clicking outside
   useEffect(() => {
     const handleOutsideClick = (e: MouseEvent) => {
       if (
@@ -409,10 +400,7 @@ export default function StockChart({
   }, [data, timeframe]);
 
   const orbEnabled = showOrb && timeframe !== "1d";
-  const effectiveOrbMinutes =
-    orbWindowMode === "auto"
-      ? autoOrbMinutesForTf(timeframe)
-      : Number(orbWindowMode);
+  const effectiveOrbMinutes = Number(orbWindowMode) || 5;
 
   const orbSource = useMemo(() => {
     if (timeframe === "5m") return data;
@@ -619,8 +607,7 @@ export default function StockChart({
       window.removeEventListener("resize", handleResize);
       supportLineRef.current = null;
       resistanceLineRef.current = null;
-      orbHighLineRef.current = null;
-      orbLowLineRef.current = null;
+      orbSeriesRef.current = [];
       candleSeriesRef.current = null;
       fastSeriesRef.current = null;
       slowSeriesRef.current = null;
@@ -644,7 +631,7 @@ export default function StockChart({
     candleSeriesRef.current?.setMarkers(showMaCross ? markersRef.current : []);
   }, [showMaCross, showProjections]);
 
-  // Effect 3: Toggle Support/Resistance price lines
+  // Effect 3: Support/Resistance lines
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     if (!candleSeries) return;
@@ -688,44 +675,58 @@ export default function StockChart({
     timeframe,
   ]);
 
-  // Effect 3b: Draw ORB High / Low horizontal lines
+  // Effect 3b: Draw PER-DAY ORB segments (High green, Low red, Mid orange)
   useEffect(() => {
-    const candleSeries = candleSeriesRef.current;
-    if (!candleSeries) return;
+    const chart = chartRef.current;
+    if (!chart) return;
 
-    if (orbHighLineRef.current) {
-      candleSeries.removePriceLine(orbHighLineRef.current);
-      orbHighLineRef.current = null;
+    // Remove previous per-day ORB series
+    for (const s of orbSeriesRef.current) {
+      try {
+        chart.removeSeries(s);
+      } catch {
+        // ignore
+      }
     }
-    if (orbLowLineRef.current) {
-      candleSeries.removePriceLine(orbLowLineRef.current);
-      orbLowLineRef.current = null;
+    orbSeriesRef.current = [];
+
+    if (!orbEnabled || timeframe === "1d" || !orb.hasData || orb.perDay.length === 0) {
+      return;
     }
 
-    if (
-      orbEnabled &&
-      timeframe !== "1d" &&
-      orb.hasData &&
-      orb.orbHigh !== null &&
-      orb.orbLow !== null
-    ) {
-      orbHighLineRef.current = candleSeries.createPriceLine({
-        price: orb.orbHigh,
-        color: "#059669",
+    const makeSeg = (
+      color: string,
+      title: string,
+      getValue: (d: typeof orb.perDay[number]) => number
+    ) => {
+      const s = chart.addLineSeries({
+        color,
         lineWidth: 2,
-        lineStyle: LineStyle.Solid,
-        axisLabelVisible: true,
-        title: `ORB H (${orb.windowLabel})`,
+        title,
+        crosshairMarkerVisible: false,
+        priceLineVisible: false,
+        lastValueVisible: false,
       });
-      orbLowLineRef.current = candleSeries.createPriceLine({
-        price: orb.orbLow,
-        color: "#DC2626",
-        lineWidth: 2,
-        lineStyle: LineStyle.Solid,
-        axisLabelVisible: true,
-        title: `ORB L (${orb.windowLabel})`,
-      });
-    }
+      const points: { time: Time; value: number }[] = [];
+      for (const d of orb.perDay) {
+        points.push({ time: d.startTime as Time, value: getValue(d) });
+        points.push({ time: d.lastSessionCandleTime as Time, value: getValue(d) });
+      }
+      points.sort((a, b) => (a.time as number) - (b.time as number));
+      // Filter duplicates / out-of-order
+      const clean: { time: Time; value: number }[] = [];
+      for (const p of points) {
+        if (clean.length === 0 || (p.time as number) > (clean[clean.length - 1].time as number)) {
+          clean.push(p);
+        }
+      }
+      s.setData(clean);
+      orbSeriesRef.current.push(s);
+    };
+
+    makeSeg("#059669", "ORB H", (d) => d.orbHigh);
+    makeSeg("#DC2626", "ORB L", (d) => d.orbLow);
+    makeSeg("#D97706", "ORB Mid", (d) => d.orbMid);
   }, [orbEnabled, orb, timeframe, data]);
 
   // Effect 4: 1.5-second Real-Time Live Tick Stream
@@ -826,7 +827,7 @@ export default function StockChart({
           });
         }
       } catch {
-        // ignore transient failures
+        // ignore
       }
     };
 
@@ -846,6 +847,55 @@ export default function StockChart({
     (showMaCross && showProjections ? 1 : 0) +
     (showSupportResistance && stock ? 1 : 0) +
     (orbEnabled && orb.hasData ? 1 : 0);
+
+  // Breakout markers for current ORB day (triangles on breakout candle)
+  const orbBreakoutMarkers = useMemo<SeriesMarker<Time>[]>(() => {
+    if (!orbEnabled || timeframe === "1d" || !orb.hasData || !orb.perDay.length) {
+      return [];
+    }
+    const markers: SeriesMarker<Time>[] = [];
+    for (const d of orb.perDay) {
+      const session = (data || []).filter(
+        (c): c is CandleData & { time: number } => typeof c.time === "number"
+      );
+      const inRange = session.filter(
+        (c) => c.time >= d.startTime && c.time <= d.lastSessionCandleTime
+      );
+      for (const c of inRange) {
+        if (c.time <= d.endTime) continue;
+        if (c.high > d.orbHigh) {
+          markers.push({
+            time: c.time as Time,
+            position: "belowBar",
+            color: "#059669",
+            shape: "arrowUp",
+            text: "",
+          });
+          break;
+        }
+        if (c.low < d.orbLow) {
+          markers.push({
+            time: c.time as Time,
+            position: "aboveBar",
+            color: "#DC2626",
+            shape: "arrowDown",
+            text: "",
+          });
+          break;
+        }
+      }
+    }
+    return markers;
+  }, [orbEnabled, orb, timeframe, data]);
+
+  // Apply ORB breakout markers separately (combined with MA cross markers when enabled)
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+    const combined = [...(showMaCross ? markersRef.current : []), ...orbBreakoutMarkers];
+    combined.sort((a, b) => (a.time as number) - (b.time as number));
+    candleSeries.setMarkers(combined);
+  }, [showMaCross, orbBreakoutMarkers, data, timeframe]);
 
   return (
     <div className="relative w-full rounded-lg border border-[#DCE4F0] bg-white shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
@@ -907,27 +957,32 @@ export default function StockChart({
               {orbEnabled &&
                 orb.hasData &&
                 orb.orbHigh !== null &&
-                orb.orbLow !== null && (
+                orb.orbLow !== null &&
+                orb.orbMid !== null && (
                   <>
                     <span
                       className="rounded-md border border-[#DCE4F0] bg-[#F8FAFC] px-2 py-1 text-xs font-semibold tabular-nums text-slate-700"
-                      title={`Opening Range: ${orb.windowLabel} IST${
-                        orb.sessionDate ? ` • Day ${orb.sessionDate}` : ""
-                      }`}
+                      title={`ORB window ${orb.windowLabel} IST • Session ${orb.sessionDate || ""}`}
                     >
                       ORB {orb.windowLabel}
                     </span>
                     <span
                       className="rounded-md border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-1 text-xs font-semibold tabular-nums text-[#047857]"
-                      title={`ORB High: ${orb.windowLabel} IST`}
+                      title={`ORB High • ${orb.windowLabel} IST`}
                     >
                       ORB H: ₹{formatIndianPrice(orb.orbHigh)}
                     </span>
                     <span
                       className="rounded-md border border-[#FECACA] bg-[#FEF2F2] px-2 py-1 text-xs font-semibold tabular-nums text-[#B91C1C]"
-                      title={`ORB Low: ${orb.windowLabel} IST`}
+                      title={`ORB Low • ${orb.windowLabel} IST`}
                     >
                       ORB L: ₹{formatIndianPrice(orb.orbLow)}
+                    </span>
+                    <span
+                      className="rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-2 py-1 text-xs font-semibold tabular-nums text-[#B45309]"
+                      title={`ORB Mid = (High + Low) / 2`}
+                    >
+                      ORB Mid: ₹{formatIndianPrice(orb.orbMid)}
                     </span>
                     <span
                       className={`rounded-md border px-2 py-1 text-xs font-semibold tabular-nums ${
@@ -1114,11 +1169,11 @@ export default function StockChart({
                         className="h-3.5 w-3.5 rounded border-[#DCE4F0] accent-[#1D4ED8]"
                       />
                       <span className="font-medium text-slate-800">
-                        ORB Range ({orb.windowLabel || "09:15–09:30"})
+                        ORB Range ({orb.windowLabel || "09:15–09:20"})
                       </span>
                     </div>
                     <span className="text-[10px] font-medium text-[#047857]">
-                      High / Low
+                      High / Low / Mid
                     </span>
                   </label>
 
@@ -1133,9 +1188,6 @@ export default function StockChart({
                           onChange={(e) => setOrbWindowMode(e.target.value)}
                           className="rounded border border-[#DCE4F0] bg-white px-1.5 py-1 text-[11px] font-medium text-slate-700"
                         >
-                          <option value="auto">
-                            Auto ({autoOrbMinutesForTf(timeframe)}m)
-                          </option>
                           <option value="5">5 Min (09:15–09:20)</option>
                           <option value="10">10 Min (09:15–09:25)</option>
                           <option value="15">15 Min (09:15–09:30)</option>
@@ -1232,7 +1284,7 @@ export default function StockChart({
             title={
               timeframe === "1d"
                 ? "ORB is available on intraday timeframes only (5m/10m/15m/30m/1H)"
-                : "Toggle Opening Range Breakout High/Low lines"
+                : "Toggle Opening Range Breakout High/Low/Mid lines"
             }
             aria-pressed={showOrb}
             className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-semibold transition focus:outline-none focus:ring-2 focus:ring-blue-600/20 ${
@@ -1276,10 +1328,7 @@ export default function StockChart({
                 title="ORB Window: duration in minutes from 09:15 IST"
                 className="rounded-md border border-[#DCE4F0] bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#BFDBFE] focus:outline-none focus:ring-2 focus:ring-blue-600/20"
               >
-                <option value="auto">
-                  ORB: Auto ({autoOrbMinutesForTf(timeframe)}m)
-                </option>
-                <option value="5">ORB: 5m</option>
+                <option value="5">ORB: 5m (0915–0920)</option>
                 <option value="10">ORB: 10m</option>
                 <option value="15">ORB: 15m</option>
                 <option value="30">ORB: 30m</option>
@@ -1320,10 +1369,20 @@ export default function StockChart({
             </>
           )}
           {orbEnabled && orb.hasData && (
-            <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
-              <span className="h-0.5 w-3.5 rounded-full bg-[#059669]" />
-              ORB {orb.windowLabel}
-            </span>
+            <>
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                <span className="h-0.5 w-3.5 rounded-full bg-[#059669]" />
+                ORB H
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                <span className="h-0.5 w-3.5 rounded-full bg-[#DC2626]" />
+                ORB L
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                <span className="h-0.5 w-3.5 rounded-full bg-[#D97706]" />
+                ORB Mid
+              </span>
+            </>
           )}
           {showSupportResistance && stock && (
             <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
@@ -1381,6 +1440,30 @@ export default function StockChart({
                 </span>
               </span>
             )}
+          </div>
+        )}
+
+        {/* ORB Info Box like TradingView */}
+        {orbEnabled && orb.hasData && orb.current && (
+          <div className="pointer-events-none absolute right-5 top-5 z-10 flex flex-col gap-1 rounded-md border border-[#DCE4F0] bg-white/95 px-3 py-2 text-[11px] font-medium tabular-nums text-slate-700 shadow-sm backdrop-blur-sm">
+            <div className="font-semibold text-[#0B1F44]">
+              ORB Range Breakout {orb.windowLabel} • {orb.sessionDate}
+            </div>
+            <div className="flex items-center gap-3">
+              <span className="text-[#047857]">
+                H: <strong>{orb.current.orbHigh.toFixed(2)}</strong>
+              </span>
+              <span className="text-[#D97706]">
+                Mid: <strong>{orb.current.orbMid.toFixed(2)}</strong>
+              </span>
+              <span className="text-[#B91C1C]">
+                L: <strong>{orb.current.orbLow.toFixed(2)}</strong>
+              </span>
+            </div>
+            <div className="text-[10px] text-slate-500">
+              Range: {orb.current.orbRangePct.toFixed(2)}% • {orb.current.context} •{" "}
+              {orb.current.status.replace("_", " ")}
+            </div>
           </div>
         )}
 
