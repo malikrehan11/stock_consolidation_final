@@ -11,6 +11,7 @@ import {
   createChart,
 } from "lightweight-charts";
 import { api } from "../services/api";
+import { computeOrb } from "../utils/orb";
 import { Stock } from "../types/scanner";
 import { formatIndianPrice } from "../utils/exportTable";
 import {
@@ -126,6 +127,8 @@ export default function StockChart({
   const projSlowSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const supportLineRef = useRef<IPriceLine | null>(null);
   const resistanceLineRef = useRef<IPriceLine | null>(null);
+  const orbHighLineRef = useRef<IPriceLine | null>(null);
+  const orbLowLineRef = useRef<IPriceLine | null>(null);
   const markersRef = useRef<SeriesMarker<Time>[]>([]);
 
   // Live bar & EMA refs for 1.5s tick streaming without resetting chart zoom
@@ -147,6 +150,7 @@ export default function StockChart({
   const [showMaCross, setShowMaCross] = useState<boolean>(true);
   const [showProjections, setShowProjections] = useState<boolean>(true);
   const [showSupportResistance, setShowSupportResistance] = useState<boolean>(true);
+  const [showOrb, setShowOrb] = useState<boolean>(true);
   const [indicatorsOpen, setIndicatorsOpen] = useState<boolean>(false);
 
   const showMaCrossRef = useRef<boolean>(showMaCross);
@@ -301,6 +305,8 @@ export default function StockChart({
       latestLegend,
     };
   }, [data, timeframe]);
+
+  const orb = useMemo(() => computeOrb(data, timeframe), [data, timeframe]);
 
   // Effect 1: Build chart and series ONLY when candle data or timeframe changes
   useEffect(() => {
@@ -473,6 +479,8 @@ export default function StockChart({
       window.removeEventListener("resize", handleResize);
       supportLineRef.current = null;
       resistanceLineRef.current = null;
+      orbHighLineRef.current = null;
+      orbLowLineRef.current = null;
       candleSeriesRef.current = null;
       fastSeriesRef.current = null;
       slowSeriesRef.current = null;
@@ -529,6 +537,40 @@ export default function StockChart({
       }
     }
   }, [showSupportResistance, stock?.support, stock?.resistance, data, timeframe]);
+
+  // Effect 3b: Draw ORB High / Low horizontal lines
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+
+    if (orbHighLineRef.current) {
+      candleSeries.removePriceLine(orbHighLineRef.current);
+      orbHighLineRef.current = null;
+    }
+    if (orbLowLineRef.current) {
+      candleSeries.removePriceLine(orbLowLineRef.current);
+      orbLowLineRef.current = null;
+    }
+
+    if (showOrb && orb.hasData && orb.orbHigh !== null && orb.orbLow !== null) {
+      orbHighLineRef.current = candleSeries.createPriceLine({
+        price: orb.orbHigh,
+        color: "#059669",
+        lineWidth: 2,
+        lineStyle: LineStyle.Solid,
+        axisLabelVisible: true,
+        title: "ORB H",
+      });
+      orbLowLineRef.current = candleSeries.createPriceLine({
+        price: orb.orbLow,
+        color: "#DC2626",
+        lineWidth: 2,
+        lineStyle: LineStyle.Solid,
+        axisLabelVisible: true,
+        title: "ORB L",
+      });
+    }
+  }, [showOrb, orb, data, timeframe]);
 
   // Effect 4: 1.5-second Real-Time Live Tick Stream (candlestickSeries.update + EMA updates)
   useEffect(() => {
@@ -636,13 +678,14 @@ export default function StockChart({
   const activeOverlayCount =
     (showMaCross ? 1 : 0) +
     (showMaCross && showProjections ? 1 : 0) +
-    (showSupportResistance && stock ? 1 : 0);
+    (showSupportResistance && stock ? 1 : 0) +
+    (showOrb && orb.hasData ? 1 : 0);
 
   return (
     <div className="relative w-full rounded-lg border border-[#DCE4F0] bg-white shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
       {/* Chart Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#DCE4F0] px-4 py-3.5 sm:px-5">
-        {/* Left: Symbol, Name, Live Price, % Change, MA Spread, Score */}
+        {/* Left: Symbol, Name, Live Price, % Change, MA Spread, Score, ORB badges */}
         <div className="flex flex-wrap items-center gap-3">
           <div>
             <div className="flex items-center gap-2">
@@ -693,6 +736,36 @@ export default function StockChart({
               <span className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF] px-2 py-1 text-xs font-semibold tabular-nums text-[#1D4ED8]">
                 Score: {stock.score}
               </span>
+              {showOrb && orb.hasData && orb.orbHigh !== null && orb.orbLow !== null && (
+                <>
+                  <span
+                    className="rounded-md border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-1 text-xs font-semibold tabular-nums text-[#047857]"
+                    title={`Opening Range: ${orb.windowLabel} IST`}
+                  >
+                    ORB H: ₹{formatIndianPrice(orb.orbHigh)}
+                  </span>
+                  <span
+                    className="rounded-md border border-[#FECACA] bg-[#FEF2F2] px-2 py-1 text-xs font-semibold tabular-nums text-[#B91C1C]"
+                    title={`Opening Range: ${orb.windowLabel} IST`}
+                  >
+                    ORB L: ₹{formatIndianPrice(orb.orbLow)}
+                  </span>
+                  <span
+                    className={`rounded-md border px-2 py-1 text-xs font-semibold tabular-nums ${
+                      orb.status === "BREAKOUT_UP"
+                        ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#047857]"
+                        : orb.status === "BREAKDOWN"
+                        ? "border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]"
+                        : orb.status === "FAILED_BREAKOUT"
+                        ? "border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]"
+                        : "border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8]"
+                    }`}
+                    title={`Opening Range: ${orb.windowLabel} IST • Score ${orb.orbScore?.toFixed(0)}`}
+                  >
+                    ORB {orb.context} • {orb.status?.replace("_", " ")}
+                  </span>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -835,6 +908,21 @@ export default function StockChart({
                       <span className="font-medium text-slate-800">MA Crossover Projection</span>
                     </div>
                     <span className="text-[10px] font-medium text-slate-500">Dashed</span>
+                  </label>
+
+                  <label className="flex cursor-pointer items-center justify-between rounded-md px-2 py-1.5 hover:bg-[#F1F6FD]">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={showOrb}
+                        onChange={(e) => setShowOrb(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-[#DCE4F0] accent-[#1D4ED8]"
+                      />
+                      <span className="font-medium text-slate-800">
+                        ORB Range ({orb.windowLabel || "First Bar"})
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-medium text-[#047857]">High / Low</span>
                   </label>
 
                   {stock && (
